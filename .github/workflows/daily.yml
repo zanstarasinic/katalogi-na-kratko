@@ -20,9 +20,8 @@ concurrency:
 jobs:
   run:
     runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
+    outputs:
+      uploaded: ${{ steps.upload.outcome }}
     steps:
       - uses: actions/checkout@v4
 
@@ -71,14 +70,27 @@ jobs:
           npm test
           npm run build
 
-      - uses: actions/upload-pages-artifact@v5
+      - id: upload
+        uses: actions/upload-pages-artifact@v5
         with:
           path: web/dist
-      - id: deploy
-        uses: actions/deploy-pages@v5
 
       - name: Fail if any store failed
         if: steps.scrape.outcome == 'failure'
         run: |
           echo "::error::At least one store failed; see the 'Scrape stores' step. Its previous offers were kept."
           exit 1
+
+  # Publishing runs as its own job, after the build job has finished, so the uploaded site
+  # is always visible to it (in the same job it sometimes was not found). It still runs
+  # when a store failed, because the site was built with the kept offers.
+  deploy:
+    needs: run
+    if: ${{ !cancelled() && needs.run.outputs.uploaded == 'success' }}
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v5
