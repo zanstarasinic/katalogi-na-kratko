@@ -39,4 +39,10 @@ export default defineConfig({
   // GitHub Pages serves the site under /<repo>/; the workflow sets BASE_PATH.
   base: process.env.BASE_PATH || '/',
   plugins: [vue(), dataFiles()],
+  build: {
+    rollupOptions: {
+      // Second page: the shared shopping list, served at /shopping-list/.
+      input: { main: resolve(__dirname, 'index.html'), shopping: resolve(__dirname, 'shopping-list/index.html') },
+    },
+  },
 })

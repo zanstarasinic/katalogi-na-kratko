@@ -1,0 +1,569 @@
+<script setup lang="ts">
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
+import Logo from '../components/Logo.vue'
+import { between, keyForMove, newId, sorted, type Item } from './order'
+import { openList, type ListStore, type Status } from './store'
+
+const props = defineProps<{ listId: string }>()
+
+const items = shallowRef<Item[]>([])
+const status = ref<Status>('connecting')
+const ready = ref(false)
+const list = computed(() => sorted(items.value))
+const doneCount = computed(() => list.value.filter((i) => i.d).length)
+
+let store: ListStore | null = null
+let unsubscribe = () => {}
+
+onMounted(async () => {
+  store = await openList(props.listId)
+  unsubscribe = store.subscribe(
+    (next) => { items.value = next; ready.value = true },
+    (s) => { status.value = s },
+  )
+  if (!list.value.length && matchMedia('(pointer: fine)').matches) ghostEl.value?.focus()
+})
+onBeforeUnmount(() => unsubscribe())
+
+const statusText = computed(() => ({
+  connecting: 'Povezujem …',
+  live: 'V živo · ureja vsak s povezavo',
+  offline: 'Brez povezave · shranim, ko se vrne',
+  local: 'Shranjeno samo v tem brskalniku',
+})[status.value])
+
+/* ------------------------------------------------------------------ editing */
+
+const ghost = ref('')
+const ghostEl = ref<HTMLInputElement | null>(null)
+const rowsEl = ref<HTMLElement | null>(null)
+
+function inputOf(id: string) {
+  return rowsEl.value?.querySelector<HTMLInputElement>(`[data-id="${id}"] input`) ?? null
+}
+async function focusItem(id: string, caret: 'start' | 'end' = 'end') {
+  await nextTick()
+  const el = inputOf(id)
+  if (!el) return
+  el.focus()
+  const at = caret === 'start' ? 0 : el.value.length
+  el.setSelectionRange(at, at)
+}
+
+function addFromGhost() {
+  const t = ghost.value.trim()
+  if (!t) return
+  const last = list.value.at(-1)
+  store?.put({ id: newId(), t, d: false, o: between(last?.o, undefined) })
+  ghost.value = ''
+}
+
+function onType(item: Item, e: Event) {
+  store?.patch(item.id, { t: (e.target as HTMLInputElement).value })
+}
+
+function onKey(item: Item, index: number, e: KeyboardEvent) {
+  if (e.isComposing) return
+  const el = e.target as HTMLInputElement
+  if (e.key === 'Enter') {
+    e.preventDefault()
+    if (!el.value.trim()) { ghostEl.value?.focus(); return } // blur removes the empty row
+    // Like Notes: Enter splits the line at the caret and continues on a new row below.
+    const cut = el.selectionStart ?? el.value.length
+    const head = el.value.slice(0, cut), tail = el.value.slice(cut)
+    if (tail) store?.patch(item.id, { t: head })
+    const id = newId()
+    store?.put({ id, t: tail, d: false, o: between(item.o, list.value[index + 1]?.o) })
+    focusItem(id, 'start')
+  } else if (e.key === 'Backspace' && el.selectionStart === 0 && el.selectionEnd === 0) {
+    const prev = list.value[index - 1]
+    if (!prev) return
+    e.preventDefault()
+    // Join with the row above, Notes-style; an empty row simply disappears.
+    const caret = prev.t.length
+    store?.patch(prev.id, { t: prev.t + el.value })
+    store?.remove([item.id])
+    focusItem(prev.id).then(() => inputOf(prev.id)?.setSelectionRange(caret, caret))
+  } else if (e.key === 'ArrowUp' && index > 0) {
+    e.preventDefault(); focusItem(list.value[index - 1].id)
+  } else if (e.key === 'ArrowDown') {
+    e.preventDefault()
+    const next = list.value[index + 1]
+    next ? focusItem(next.id) : ghostEl.value?.focus()
+  }
+}
+
+function onGhostKey(e: KeyboardEvent) {
+  if (e.isComposing) return
+  if (e.key === 'Enter') { e.preventDefault(); addFromGhost() }
+  else if ((e.key === 'ArrowUp' || (e.key === 'Backspace' && !ghost.value)) && list.value.length) {
+    e.preventDefault(); focusItem(list.value.at(-1)!.id)
+  }
+}
+
+function onBlur(item: Item) {
+  if (drag.value?.id === item.id) return
+  const live = items.value.find((i) => i.id === item.id)
+  if (live && !live.t.trim()) store?.remove([item.id])
+}
+
+function toggle(item: Item) {
+  store?.patch(item.id, { d: !item.d })
+}
+
+function clearDone() {
+  store?.remove(list.value.filter((i) => i.d).map((i) => i.id))
+}
+
+/* ------------------------------------------------------------------ share */
+
+const shared = ref(false)
+async function share() {
+  const url = location.href
+  if (navigator.share && matchMedia('(pointer: coarse)').matches) {
+    try { await navigator.share({ title: 'Nakupovalni seznam', url }); return } catch { /* cancelled */ }
+    return
+  }
+  try {
+    await navigator.clipboard.writeText(url)
+    shared.value = true
+    setTimeout(() => (shared.value = false), 2200)
+  } catch {
+    prompt('Kopiraj povezavo do seznama:', url)
+  }
+}
+
+/* ------------------------------------------------------------------ drag to reorder */
+// The grabbed row follows the finger; the others slide aside as it passes their middle.
+// On release it springs into its slot, and only then is the one new order key written.
+
+interface Drag {
+  id: string
+  from: number
+  to: number
+  pointer: number
+  startY: number
+  startScroll: number
+  y: number
+  tops: number[]
+  heights: number[]
+  settling: boolean
+}
+const drag = ref<Drag | null>(null)
+const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches
+let raf = 0
+
+function onGrab(index: number, e: PointerEvent) {
+  if (drag.value || (e.pointerType === 'mouse' && e.button !== 0)) return
+  const rows = [...(rowsEl.value?.querySelectorAll<HTMLElement>('.slot[data-id]') ?? [])]
+  if (!rows.length) return
+  e.preventDefault()
+  ;(document.activeElement as HTMLElement | null)?.blur?.()
+  ;(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId)
+  const rects = rows.map((r) => r.getBoundingClientRect())
+  drag.value = {
+    id: list.value[index].id,
+    from: index,
+    to: index,
+    pointer: e.pointerId,
+    startY: e.clientY,
+    startScroll: scrollY,
+    y: 0,
+    tops: rects.map((r) => r.top + scrollY),
+    heights: rects.map((r) => r.height),
+    settling: false,
+  }
+  lastClientY = e.clientY
+  navigator.vibrate?.(8)
+  raf = requestAnimationFrame(autoScroll)
+}
+
+let lastClientY = 0
+function onMove(e: PointerEvent) {
+  const d = drag.value
+  if (!d || d.settling || e.pointerId !== d.pointer) return
+  lastClientY = e.clientY
+  track(d)
+}
+
+function track(d: Drag) {
+  const min = d.tops[0] - d.tops[d.from]
+  const max = d.tops.at(-1)! + d.heights.at(-1)! - (d.tops[d.from] + d.heights[d.from])
+  d.y = Math.min(max + 12, Math.max(min - 12, lastClientY - d.startY + (scrollY - d.startScroll)))
+  const center = d.tops[d.from] + d.y + d.heights[d.from] / 2
+  let to = d.from
+  while (to + 1 < d.tops.length && d.tops[to + 1] + d.heights[to + 1] / 2 < center) to++
+  while (to - 1 >= 0 && d.tops[to - 1] + d.heights[to - 1] / 2 > center) to--
+  d.to = to
+}
+
+// Long lists on a phone: hold the row near the screen edge and the page scrolls with it.
+function autoScroll() {
+  const d = drag.value
+  if (!d || d.settling) return
+  const edge = 72
+  const speed = lastClientY < edge ? -(edge - lastClientY) / 4 : lastClientY > innerHeight - edge ? (lastClientY - innerHeight + edge) / 4 : 0
+  if (speed) { scrollBy(0, speed); track(d) }
+  raf = requestAnimationFrame(autoScroll)
+}
+
+function onDrop(e: PointerEvent) {
+  const d = drag.value
+  if (!d || d.settling || e.pointerId !== d.pointer) return
+  cancelAnimationFrame(raf)
+  d.settling = true
+  const target = d.to > d.from
+    ? d.tops[d.to] + d.heights[d.to] - (d.tops[d.from] + d.heights[d.from])
+    : d.tops[d.to] - d.tops[d.from]
+  const finish = () => {
+    if (d.to !== d.from) store?.patch(d.id, { o: keyForMove(list.value, d.from, d.to) })
+    drag.value = null
+  }
+  if (reduced) { finish(); return }
+  // Slightly under-damped spring: the row lands with a whisper of overshoot.
+  let x = d.y, v = 0, prev = performance.now()
+  const k = 520, c = 2 * Math.sqrt(k) * 0.72
+  const step = (now: number) => {
+    const dt = Math.min(0.032, (now - prev) / 1000)
+    prev = now
+    v += (-k * (x - target) - c * v) * dt
+    x += v * dt
+    d.y = x
+    if (Math.abs(x - target) < 0.4 && Math.abs(v) < 6) { d.y = target; finish(); return }
+    raf = requestAnimationFrame(step)
+  }
+  raf = requestAnimationFrame(step)
+}
+
+function rowStyle(index: number) {
+  const d = drag.value
+  if (!d) return undefined
+  if (index === d.from) return { transform: `translate3d(0, ${d.y}px, 0)` }
+  const h = d.heights[d.from]
+  if (d.from < d.to && index > d.from && index <= d.to) return { transform: `translate3d(0, ${-h}px, 0)` }
+  if (d.from > d.to && index < d.from && index >= d.to) return { transform: `translate3d(0, ${h}px, 0)` }
+  return { transform: 'translate3d(0, 0, 0)' }
+}
+</script>
+
+<template>
+  <header class="bar">
+    <div class="sl-bar">
+      <a class="brand" href="../" aria-label="Katalogi na kratko, nazaj na akcije">
+        <Logo :size="30" />
+        <span class="word">Katalogi <em>na kratko</em></span>
+      </a>
+      <button type="button" class="share" :class="{ ok: shared }" @click="share">
+        <svg v-if="!shared" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+          stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M9.5 14.5 14.5 9.5M8 11l-2 2a3.5 3.5 0 0 0 5 5l2-2M16 13l2-2a3.5 3.5 0 0 0-5-5l-2 2" />
+        </svg>
+        <svg v-else width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"
+          stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 12 5 5 9-10" /></svg>
+        <span aria-live="polite">{{ shared ? 'Povezava kopirana' : 'Deli seznam' }}</span>
+      </button>
+    </div>
+  </header>
+
+  <main class="sheet" :class="{ dragging: drag }" @pointermove="onMove" @pointerup="onDrop" @pointercancel="onDrop">
+    <div class="head">
+      <h1>Nakupovalni seznam</h1>
+      <p class="meta">
+        <span class="pulse" :class="status" aria-hidden="true" />
+        <span>{{ statusText }}</span>
+        <span v-if="list.length" class="tally"><b>{{ doneCount }}</b>/{{ list.length }}</span>
+      </p>
+    </div>
+
+    <ul ref="rowsEl" class="rows" :aria-busy="!ready">
+      <TransitionGroup name="row">
+        <!-- The li is what TransitionGroup animates; the drag moves the inner row only. -->
+        <li v-for="(item, i) in list" :key="item.id" :data-id="item.id" class="slot">
+         <div class="row" :class="{ done: item.d, lifted: drag?.id === item.id, settling: drag?.id === item.id && drag.settling }"
+          :style="rowStyle(i)">
+          <button type="button" class="tick" role="checkbox" :aria-checked="item.d"
+            :aria-label="item.t || 'Prazna vrstica'" @click="toggle(item)">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 12.5 3.2 3.2L17 8.8" /></svg>
+          </button>
+          <label class="field">
+            <input :value="item.t" type="text" enterkeyhint="next" autocomplete="off" spellcheck="false"
+              aria-label="Izdelek" @input="onType(item, $event)" @keydown="onKey(item, i, $event)" @blur="onBlur(item)" />
+            <span class="strike" aria-hidden="true">{{ item.t }}</span>
+          </label>
+          <span class="grip" aria-hidden="true" title="Povleci za premik" @pointerdown="onGrab(i, $event)">
+            <svg width="14" height="20" viewBox="0 0 14 20"><circle cx="4" cy="4" r="1.6" /><circle cx="10" cy="4" r="1.6" />
+              <circle cx="4" cy="10" r="1.6" /><circle cx="10" cy="10" r="1.6" /><circle cx="4" cy="16" r="1.6" /><circle cx="10" cy="16" r="1.6" /></svg>
+          </span>
+         </div>
+        </li>
+      </TransitionGroup>
+      <li class="slot"><div class="row ghost">
+        <span class="tick" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><path d="M12 7.5v9M7.5 12h9" /></svg>
+        </span>
+        <label class="field">
+          <input ref="ghostEl" v-model="ghost" type="text" enterkeyhint="enter" autocomplete="off" spellcheck="false"
+            placeholder="Dodaj izdelek" aria-label="Dodaj izdelek" @keydown="onGhostKey" @blur="addFromGhost" />
+        </label>
+      </div></li>
+    </ul>
+
+    <footer class="foot">
+      <p v-if="!list.length && ready" class="hint">Napiši izdelek in pritisni Enter. Kdor ima povezavo, lahko dodaja s tabo.</p>
+      <button v-if="doneCount" type="button" class="clear-done" @click="clearDone">
+        Odstrani obkljukane <span class="n">{{ doneCount }}</span>
+      </button>
+    </footer>
+  </main>
+</template>
+
+<style scoped>
+.sl-bar {
+  max-width: 640px;
+  margin: 0 auto;
+  min-height: var(--bar-h);
+  padding: 10px 20px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+.share {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 40px;
+  padding: 0 16px 0 13px;
+  border: 0;
+  border-radius: 999px;
+  background: #2c3531;
+  color: #fff;
+  font-weight: 700;
+  font-size: .88rem;
+  white-space: nowrap;
+  transition: background .2s, color .2s;
+}
+.share:hover { background: #3a4540; }
+.share.ok { background: var(--yolk); color: var(--slate-900); }
+
+/* ------------------------------------------------------------------ the sheet */
+.sheet {
+  max-width: 640px;
+  margin: 28px auto 96px;
+  padding: 0 20px;
+}
+.head { padding: 8px 4px 18px; }
+h1 {
+  margin: 0;
+  font-weight: 900;
+  font-stretch: 72%;
+  font-size: clamp(2.2rem, 7vw, 3rem);
+  line-height: .95;
+  letter-spacing: -.02em;
+  text-wrap: balance;
+}
+.meta {
+  margin: 12px 0 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: .8rem;
+  font-weight: 600;
+  color: var(--slate-500);
+}
+.pulse { width: 8px; height: 8px; border-radius: 50%; background: var(--stone-300); flex-shrink: 0; transition: background .3s, box-shadow .3s; }
+.pulse.live { background: var(--fresh); box-shadow: 0 0 0 3px rgb(76 194 107 / .22); }
+.pulse.offline { background: var(--paprika); box-shadow: 0 0 0 3px rgb(214 49 31 / .18); }
+.pulse.connecting { animation: breathe 1.2s ease-in-out infinite alternate; }
+@keyframes breathe { to { opacity: .35; } }
+.tally { margin-left: auto; font-variant-numeric: tabular-nums; }
+.tally b { color: var(--slate-900); font-weight: 800; }
+
+.rows {
+  list-style: none;
+  margin: 0;
+  padding: 6px 0;
+  position: relative;
+  background: var(--paper);
+  border-radius: 14px;
+  box-shadow: 0 1px 2px rgb(29 36 33 / .05), 0 10px 30px -18px rgb(29 36 33 / .25);
+}
+
+/* ------------------------------------------------------------------ a row */
+.slot { position: relative; }
+.row {
+  --ink: var(--slate-900);
+  position: relative;
+  display: grid;
+  grid-template-columns: 52px minmax(0, 1fr) 44px;
+  align-items: center;
+  min-height: 52px;
+  background: var(--paper);
+  border-radius: 10px;
+}
+/* Hairline that starts at the text, like Notes. */
+.slot + .slot > .row::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 52px;
+  right: 16px;
+  height: 1px;
+  background: var(--stone-150);
+}
+.dragging .row { transition: transform .26s cubic-bezier(.2, .9, .25, 1); }
+.dragging .slot > .row::before { opacity: 0; }
+.row.lifted {
+  z-index: 2;
+  transition: box-shadow .2s ease-out, scale .2s ease-out;
+  scale: 1.025;
+  box-shadow: 0 2px 4px rgb(29 36 33 / .06), 0 18px 34px -12px rgb(29 36 33 / .32);
+}
+.row.lifted.settling { scale: 1; box-shadow: 0 1px 2px rgb(29 36 33 / 0); }
+
+.tick {
+  justify-self: center;
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: 0;
+  background: none;
+  border-radius: 50%;
+}
+.tick svg {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  box-shadow: inset 0 0 0 1.75px var(--stone-300);
+  fill: none;
+  stroke: var(--slate-900);
+  stroke-width: 2.4;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  transition: background .18s ease-out, box-shadow .18s ease-out, scale .3s cubic-bezier(.3, 1.6, .5, 1);
+}
+.tick path { stroke-dasharray: 16; stroke-dashoffset: 16; transition: stroke-dashoffset .22s ease-out; }
+.tick:hover svg { box-shadow: inset 0 0 0 1.75px var(--slate-500); }
+.done .tick svg { background: var(--yolk); box-shadow: inset 0 0 0 1.75px var(--yolk); scale: 1.06; }
+.done .tick path { stroke-dashoffset: 0; transition-delay: .06s; }
+.tick:active svg { scale: .88; }
+
+.field {
+  display: grid;
+  align-items: center;
+  min-width: 0;
+  height: 100%;
+}
+.field > * { grid-area: 1 / 1; }
+.field input {
+  width: 100%;
+  min-width: 0;
+  height: 100%;
+  padding: 14px 4px 14px 0;
+  border: 0;
+  outline: 0;
+  background: none;
+  font-size: 1.06rem;
+  font-weight: 560;
+  color: var(--ink);
+  text-overflow: ellipsis;
+  transition: color .25s;
+}
+.field input::placeholder { color: var(--slate-500); font-weight: 500; }
+/* An invisible copy of the text that is exactly as wide as the words: its line is the strike. */
+.strike {
+  justify-self: start;
+  max-width: 100%;
+  overflow: hidden;
+  white-space: pre;
+  font-size: 1.06rem;
+  font-weight: 560;
+  color: transparent;
+  pointer-events: none;
+  position: relative;
+  visibility: hidden;
+}
+.strike::after {
+  content: '';
+  visibility: visible;
+  position: absolute;
+  left: -2px;
+  right: -2px;
+  top: 52%;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--slate-500);
+  transform: scaleX(0);
+  transform-origin: left;
+  transition: transform .32s cubic-bezier(.65, 0, .35, 1);
+}
+.done { --ink: var(--slate-500); }
+.done .strike::after { transform: scaleX(1); }
+
+.grip {
+  justify-self: center;
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  fill: var(--stone-300);
+  cursor: grab;
+  touch-action: none;
+  transition: fill .15s;
+}
+.row:hover .grip, .lifted .grip { fill: var(--slate-500); }
+.dragging, .dragging * { cursor: grabbing !important; user-select: none; }
+
+.ghost .tick svg { box-shadow: none; stroke: var(--slate-500); stroke-width: 2; }
+.ghost .tick path { stroke-dasharray: none; stroke-dashoffset: 0; }
+.ghost:focus-within .tick svg { stroke: var(--paprika); }
+
+/* ------------------------------------------------------------------ live arrivals */
+/* Rows added here or on someone else's phone settle in from a soft blur. */
+.row-enter-active { transition: opacity .32s ease-out, transform .38s cubic-bezier(.2, .9, .25, 1), filter .32s ease-out; }
+.row-enter-from { opacity: 0; transform: translateY(-8px); filter: blur(4px); }
+.row-leave-active { position: absolute; left: 0; right: 0; transition: opacity .2s ease-in, transform .2s ease-in; }
+.row-leave-to { opacity: 0; transform: translateX(12px); }
+.row-move { transition: transform .34s cubic-bezier(.2, .9, .25, 1); }
+
+/* ------------------------------------------------------------------ foot */
+.foot {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  padding-top: 18px;
+}
+.hint { margin: 0; max-width: 34ch; text-align: center; font-size: .86rem; line-height: 1.4; color: var(--slate-500); }
+.clear-done {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 40px;
+  padding: 0 16px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--stone-150);
+  font-size: .86rem;
+  font-weight: 700;
+  color: var(--slate-700);
+  transition: background .15s;
+}
+.clear-done:hover { background: var(--stone-300); }
+
+@media (max-width: 520px) {
+  .sl-bar { padding: 8px 14px; }
+  .word { font-size: 1.12rem; }
+  .sheet { margin-top: 18px; padding: 0 10px; }
+  .head { padding-inline: 8px; }
+}
+@media (max-width: 380px) {
+  .word { display: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .row, .row *, .row::after, .strike::after { transition-duration: 0s !important; }
+  .row-enter-active, .row-leave-active, .row-move { transition: none; }
+}
+</style>

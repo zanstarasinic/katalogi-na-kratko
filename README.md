@@ -75,3 +75,16 @@ items landed in "drugo", so mappings can be improved over time. The frontend nev
 
 Prices come from the stores' websites and may differ in a given shop. Images are linked,
 not copied. Each store's terms of use should be read before the site is promoted.
+
+## Shared shopping list (`/shopping-list/`)
+
+A second page: a checklist that everyone with the link can edit. The list id lives in the URL
+hash (`/shopping-list/#abc123…`). Without Firebase config it works but saves only in the browser.
+
+To make it shared (free Firebase Spark plan, about 5 minutes):
+
+1. console.firebase.google.com → Add project (Analytics off).
+2. Build → Realtime Database → Create database (Europe-west1, start in locked mode).
+3. Rules tab → paste `database.rules.json` from this repo → Publish.
+4. Project settings → Your apps → Web (`</>`) → register → copy the `firebaseConfig` object
+   into `web/src/shopping/firebase-config.ts` (the values are public; the rules protect the data).

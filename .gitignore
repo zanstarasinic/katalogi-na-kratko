@@ -9,3 +9,4 @@ web/dist/
 .impeccable/mocks/
 .impeccable/questions/
 .impeccable/brief-body.md
+firebase-debug.log
