@@ -1,0 +1,23 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "lists": {
+      "$list": {
+        ".read": "$list.matches(/^[a-z0-9]{6,32}$/)",
+        ".write": "$list.matches(/^[a-z0-9]{6,32}$/)",
+        "seen": { ".validate": "newData.isNumber()" },
+        "items": {
+          "$item": {
+            ".validate": "newData.hasChildren(['t', 'd', 'o'])",
+            "t": { ".validate": "newData.isString() && newData.val().length <= 200" },
+            "d": { ".validate": "newData.isBoolean()" },
+            "o": { ".validate": "newData.isNumber()" },
+            "$other": { ".validate": false }
+          }
+        },
+        "$other": { ".validate": false }
+      }
+    }
+  }
+}
