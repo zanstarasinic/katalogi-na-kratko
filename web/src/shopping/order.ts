@@ -5,8 +5,10 @@ export interface Item {
   id: string
   /** text */
   t: string
-  /** done */
+  /** have it (ticked in Načrt); items we don't have are on the Nakup list */
   d: boolean
+  /** in the cart (ticked in Nakup) */
+  c?: boolean
   /** order key */
   o: number
 }

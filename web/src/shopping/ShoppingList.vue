@@ -9,8 +9,19 @@ const props = defineProps<{ listId: string }>()
 const items = shallowRef<Item[]>([])
 const status = ref<Status>('connecting')
 const ready = ref(false)
-const list = computed(() => sorted(items.value))
-const doneCount = computed(() => list.value.filter((i) => i.d).length)
+const all = computed(() => sorted(items.value))
+
+// Two views of one list. Načrt (plan) holds everything we usually need: ticked = we have it.
+// Nakup (shopping) shows only what we don't have: ticked = in the cart.
+type Tab = 'shop' | 'plan'
+const TAB_KEY = 'kk-seznam:zavihek'
+const tab = ref<Tab>(localStorage.getItem(TAB_KEY) === 'plan' ? 'plan' : 'shop')
+function setTab(t: Tab) { tab.value = t; localStorage.setItem(TAB_KEY, t) }
+
+const list = computed(() => (tab.value === 'plan' ? all.value : all.value.filter((i) => !i.d)))
+const checked = (i: Item) => (tab.value === 'plan' ? i.d : !!i.c)
+const doneCount = computed(() => list.value.filter(checked).length)
+const shopCount = computed(() => all.value.filter((i) => !i.d).length)
 
 let store: ListStore | null = null
 let unsubscribe = () => {}
@@ -21,7 +32,7 @@ onMounted(async () => {
     (next) => { items.value = next; ready.value = true },
     (s) => { status.value = s },
   )
-  if (!list.value.length && matchMedia('(pointer: fine)').matches) ghostEl.value?.focus()
+  if (!all.value.length && matchMedia('(pointer: fine)').matches) ghostEl.value?.focus()
 })
 onBeforeUnmount(() => unsubscribe())
 
@@ -53,8 +64,9 @@ async function focusItem(id: string, caret: 'start' | 'end' = 'end') {
 function addFromGhost() {
   const t = ghost.value.trim()
   if (!t) return
-  const last = list.value.at(-1)
-  store?.put({ id: newId(), t, d: false, o: between(last?.o, undefined) })
+  // New items are needed items: they appear on Nakup and in Načrt.
+  const last = all.value.at(-1)
+  store?.put({ id: newId(), t, d: false, c: false, o: between(last?.o, undefined) })
   ghost.value = ''
 }
 
@@ -73,7 +85,7 @@ function onKey(item: Item, index: number, e: KeyboardEvent) {
     const head = el.value.slice(0, cut), tail = el.value.slice(cut)
     if (tail) store?.patch(item.id, { t: head })
     const id = newId()
-    store?.put({ id, t: tail, d: false, o: between(item.o, list.value[index + 1]?.o) })
+    store?.put({ id, t: tail, d: false, c: false, o: between(item.o, list.value[index + 1]?.o) })
     focusItem(id, 'start')
   } else if (e.key === 'Backspace' && el.selectionStart === 0 && el.selectionEnd === 0) {
     const prev = list.value[index - 1]
@@ -108,11 +120,13 @@ function onBlur(item: Item) {
 }
 
 function toggle(item: Item) {
-  store?.patch(item.id, { d: !item.d })
+  if (tab.value === 'plan') store?.patch(item.id, { d: !item.d, c: false })
+  else store?.patch(item.id, { c: !item.c })
 }
 
-function clearDone() {
-  store?.remove(list.value.filter((i) => i.d).map((i) => i.id))
+// End of the trip: what went in the cart is now something we have.
+function finishTrip() {
+  for (const i of list.value) if (i.c) store?.patch(i.id, { d: true, c: false })
 }
 
 /* ------------------------------------------------------------------ share */
@@ -273,15 +287,24 @@ function rowStyle(index: number) {
         <span>{{ statusText }}</span>
         <span v-if="list.length" class="tally"><b>{{ doneCount }}</b>/{{ list.length }}</span>
       </p>
+      <div class="tabs" role="tablist" aria-label="Pogled" :data-tab="tab">
+        <span class="thumb" aria-hidden="true" />
+        <button type="button" role="tab" :aria-selected="tab === 'shop'" @click="setTab('shop')">
+          Nakup <span class="n">{{ shopCount }}</span>
+        </button>
+        <button type="button" role="tab" :aria-selected="tab === 'plan'" @click="setTab('plan')">
+          Načrt <span class="n">{{ all.length }}</span>
+        </button>
+      </div>
     </div>
 
     <ul ref="rowsEl" class="rows" :aria-busy="!ready">
-      <TransitionGroup name="row">
+      <TransitionGroup :key="tab" name="row">
         <!-- The li is what TransitionGroup animates; the drag moves the inner row only. -->
         <li v-for="(item, i) in list" :key="item.id" :data-id="item.id" class="slot">
-         <div class="row" :class="{ done: item.d, lifted: drag?.id === item.id, settling: drag?.id === item.id && drag.settling }"
+         <div class="row" :class="{ done: checked(item), struck: tab === 'shop' && item.c, lifted: drag?.id === item.id, settling: drag?.id === item.id && drag.settling }"
           :style="rowStyle(i)">
-          <button type="button" class="tick" role="checkbox" :aria-checked="item.d"
+          <button type="button" class="tick" role="checkbox" :aria-checked="checked(item)"
             :aria-label="item.t || 'Prazna vrstica'" @click="toggle(item)">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 12.5 3.2 3.2L17 8.8" /></svg>
           </button>
@@ -303,16 +326,21 @@ function rowStyle(index: number) {
         </span>
         <label class="field">
           <input ref="ghostEl" v-model="ghost" type="text" enterkeyhint="enter" autocomplete="off" spellcheck="false"
-            placeholder="Dodaj izdelek" aria-label="Dodaj izdelek" @keydown="onGhostKey" @blur="addFromGhost" />
+            :placeholder="tab === 'plan' ? 'Dodaj v načrt' : 'Dodaj izdelek'" aria-label="Dodaj izdelek" @keydown="onGhostKey" @blur="addFromGhost" />
         </label>
       </div></li>
     </ul>
 
     <footer class="foot">
-      <p v-if="!list.length && ready" class="hint">Napiši izdelek in pritisni Enter. Kdor ima povezavo, lahko dodaja s tabo.</p>
-      <button v-if="doneCount" type="button" class="clear-done" @click="clearDone">
-        Odstrani obkljukane <span class="n">{{ doneCount }}</span>
-      </button>
+      <p v-if="!all.length && ready" class="hint">Napiši izdelek in pritisni Enter. Kdor ima povezavo, lahko dodaja s tabo.</p>
+      <p v-else-if="tab === 'shop' && !list.length && ready" class="hint">Vse imamo. Ko kaj zmanjka, ga odkljukaj v Načrtu.</p>
+      <p v-else-if="tab === 'plan' && ready" class="hint">Obkljukano pomeni, da imamo. Ostalo je na seznamu Nakup.</p>
+      <template v-if="tab === 'shop' && doneCount">
+        <button type="button" class="finish" @click="finishTrip">
+          Zaključi nakup <span class="n">{{ doneCount }}</span>
+        </button>
+        <p class="hint">Obkljukano gre v Načrt kot »imamo«.</p>
+      </template>
     </footer>
   </main>
 </template>
@@ -500,7 +528,7 @@ h1 {
   transition: transform .32s cubic-bezier(.65, 0, .35, 1);
 }
 .done { --ink: var(--slate-500); }
-.done .strike::after { transform: scaleX(1); }
+.struck .strike::after { transform: scaleX(1); }
 
 .grip {
   justify-self: center;
@@ -537,21 +565,61 @@ h1 {
   padding-top: 18px;
 }
 .hint { margin: 0; max-width: 34ch; text-align: center; font-size: .86rem; line-height: 1.4; color: var(--slate-500); }
-.clear-done {
+.finish {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  height: 40px;
-  padding: 0 16px;
+  gap: 10px;
+  height: 48px;
+  padding: 0 22px;
   border: 0;
   border-radius: 999px;
-  background: var(--stone-150);
-  font-size: .86rem;
-  font-weight: 700;
-  color: var(--slate-700);
-  transition: background .15s;
+  background: var(--slate-900);
+  color: #fff;
+  font-size: .95rem;
+  font-weight: 800;
+  transition: background .15s, scale .2s cubic-bezier(.3, 1.6, .5, 1);
 }
-.clear-done:hover { background: var(--stone-300); }
+.finish .n { color: var(--slate-900); background: var(--yolk); border-radius: 999px; padding: 2px 8px; font-size: .8rem; font-weight: 800; }
+.finish:hover { background: var(--slate-700); }
+.finish:active { scale: .96; }
+.foot .hint + .finish { margin-top: 4px; }
+
+/* ------------------------------------------------------------------ Nakup / Načrt switch */
+.tabs {
+  position: relative;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  margin-top: 18px;
+  padding: 4px;
+  border-radius: 12px;
+  background: var(--stone-150);
+}
+.tabs button {
+  position: relative;
+  z-index: 1;
+  height: 40px;
+  border: 0;
+  background: none;
+  border-radius: 9px;
+  font-size: .95rem;
+  font-weight: 750;
+  color: var(--slate-500);
+  transition: color .2s;
+}
+.tabs button[aria-selected='true'] { color: var(--slate-900); }
+.tabs .n { margin-left: 4px; }
+.thumb {
+  position: absolute;
+  top: 4px;
+  bottom: 4px;
+  left: 4px;
+  width: calc(50% - 4px);
+  border-radius: 9px;
+  background: var(--paper);
+  box-shadow: 0 1px 2px rgb(29 36 33 / .08), 0 4px 12px -6px rgb(29 36 33 / .25);
+  transition: translate .42s cubic-bezier(.3, 1.35, .5, 1);
+}
+.tabs[data-tab='plan'] .thumb { translate: 100% 0; }
 
 @media (max-width: 520px) {
   .sl-bar { padding: 8px 14px; }

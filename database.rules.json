@@ -12,6 +12,7 @@
             ".validate": "newData.hasChildren(['t', 'd', 'o'])",
             "t": { ".validate": "newData.isString() && newData.val().length <= 200" },
             "d": { ".validate": "newData.isBoolean()" },
+            "c": { ".validate": "newData.isBoolean()" },
             "o": { ".validate": "newData.isNumber()" },
             "$other": { ".validate": false }
           }

@@ -30,7 +30,7 @@ async function firebaseStore(listId: string): Promise<ListStore> {
       onStatus('connecting')
       const offData = db.onValue(itemsRef, (snap) => {
         const val = (snap.val() ?? {}) as Record<string, Row>
-        onItems(Object.entries(val).map(([id, r]) => ({ id, t: r.t ?? '', d: !!r.d, o: r.o ?? 0 })))
+        onItems(Object.entries(val).map(([id, r]) => ({ id, t: r.t ?? '', d: !!r.d, c: !!r.c, o: r.o ?? 0 })))
       })
       const offConn = db.onValue(db.ref(database, '.info/connected'), (snap) => {
         onStatus(snap.val() ? 'live' : 'offline')
