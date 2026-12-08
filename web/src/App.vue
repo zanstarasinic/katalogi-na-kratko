@@ -191,6 +191,8 @@ watch(sheetOpen, open => document.documentElement.classList.toggle('no-scroll', 
 function onKey(e: KeyboardEvent) { if (e.key === 'Escape') sheetOpen.value = false }
 onMounted(() => window.addEventListener('keydown', onKey))
 onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
+
+const listHref = `${import.meta.env.BASE_URL}shopping-list/`
 </script>
 
 <template>
@@ -207,10 +209,16 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
           <Icon name="close" :size="16" />
         </button>
       </label>
-      <p v-if="meta" class="fresh">
-        <span class="dot" aria-hidden="true" />
-        <span>Posodobljeno <b>{{ freshness }}</b></span>
-      </p>
+      <div class="bar-end">
+        <p v-if="meta" class="fresh">
+          <span class="dot" aria-hidden="true" />
+          <span>Posodobljeno <b>{{ freshness }}</b></span>
+        </p>
+        <a class="list-link" :href="listHref" aria-label="Nakupovalni seznam">
+          <Icon name="list" />
+          <span>Seznam</span>
+        </a>
+      </div>
     </div>
   </header>
 
