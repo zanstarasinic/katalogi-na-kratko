@@ -18,8 +18,12 @@ const TAB_KEY = 'kk-seznam:zavihek'
 const tab = ref<Tab>(localStorage.getItem(TAB_KEY) === 'plan' ? 'plan' : 'shop')
 function setTab(t: Tab) { tab.value = t; localStorage.setItem(TAB_KEY, t) }
 
-const list = computed(() => (tab.value === 'plan' ? all.value : all.value.filter((i) => !i.d)))
 const checked = (i: Item) => (tab.value === 'plan' ? i.d : !!i.c)
+// Ticked items sink to the bottom (display only: unticking puts an item back in its place).
+const list = computed(() => {
+  const base = tab.value === 'plan' ? all.value : all.value.filter((i) => !i.d)
+  return [...base.filter((i) => !checked(i)), ...base.filter(checked)]
+})
 const doneCount = computed(() => list.value.filter(checked).length)
 const shopCount = computed(() => all.value.filter((i) => !i.d).length)
 
@@ -85,7 +89,9 @@ function onKey(item: Item, index: number, e: KeyboardEvent) {
     const head = el.value.slice(0, cut), tail = el.value.slice(cut)
     if (tail) store?.patch(item.id, { t: head })
     const id = newId()
-    store?.put({ id, t: tail, d: false, c: false, o: between(item.o, list.value[index + 1]?.o) })
+    const next = list.value[index + 1]
+    const after = next && !checked(next) ? next.o : undefined // new rows are unticked
+    store?.put({ id, t: tail, d: false, c: false, o: between(item.o, after) })
     focusItem(id, 'start')
   } else if (e.key === 'Backspace' && el.selectionStart === 0 && el.selectionEnd === 0) {
     const prev = list.value[index - 1]
@@ -161,6 +167,9 @@ interface Drag {
   y: number
   tops: number[]
   heights: number[]
+  /** first and last index of the grabbed row's group (unticked or ticked) */
+  lo: number
+  hi: number
   settling: boolean
 }
 const drag = ref<Drag | null>(null)
@@ -175,6 +184,9 @@ function onGrab(index: number, e: PointerEvent) {
   ;(document.activeElement as HTMLElement | null)?.blur?.()
   ;(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId)
   const rects = rows.map((r) => r.getBoundingClientRect())
+  const on = checked(list.value[index])
+  const firstTicked = list.value.findIndex(checked)
+  const split = firstTicked === -1 ? list.value.length : firstTicked
   drag.value = {
     id: list.value[index].id,
     from: index,
@@ -185,6 +197,8 @@ function onGrab(index: number, e: PointerEvent) {
     y: 0,
     tops: rects.map((r) => r.top + scrollY),
     heights: rects.map((r) => r.height),
+    lo: on ? split : 0,
+    hi: on ? list.value.length - 1 : split - 1,
     settling: false,
   }
   lastClientY = e.clientY
@@ -201,13 +215,14 @@ function onMove(e: PointerEvent) {
 }
 
 function track(d: Drag) {
-  const min = d.tops[0] - d.tops[d.from]
-  const max = d.tops.at(-1)! + d.heights.at(-1)! - (d.tops[d.from] + d.heights[d.from])
+  // A row moves only within its own group: ticked rows always stay below unticked ones.
+  const min = d.tops[d.lo] - d.tops[d.from]
+  const max = d.tops[d.hi] + d.heights[d.hi] - (d.tops[d.from] + d.heights[d.from])
   d.y = Math.min(max + 12, Math.max(min - 12, lastClientY - d.startY + (scrollY - d.startScroll)))
   const center = d.tops[d.from] + d.y + d.heights[d.from] / 2
   let to = d.from
-  while (to + 1 < d.tops.length && d.tops[to + 1] + d.heights[to + 1] / 2 < center) to++
-  while (to - 1 >= 0 && d.tops[to - 1] + d.heights[to - 1] / 2 > center) to--
+  while (to + 1 <= d.hi && d.tops[to + 1] + d.heights[to + 1] / 2 < center) to++
+  while (to - 1 >= d.lo && d.tops[to - 1] + d.heights[to - 1] / 2 > center) to--
   d.to = to
 }
 
@@ -230,7 +245,9 @@ function onDrop(e: PointerEvent) {
     ? d.tops[d.to] + d.heights[d.to] - (d.tops[d.from] + d.heights[d.from])
     : d.tops[d.to] - d.tops[d.from]
   const finish = () => {
-    if (d.to !== d.from) store?.patch(d.id, { o: keyForMove(list.value, d.from, d.to) })
+    // Neighbours come from the row's own group, so a row of the other group never sets its key.
+    const group = list.value.slice(d.lo, d.hi + 1)
+    if (d.to !== d.from) store?.patch(d.id, { o: keyForMove(group, d.from - d.lo, d.to - d.lo) })
     drag.value = null
   }
   if (reduced) { finish(); return }
