@@ -135,6 +135,12 @@ function finishTrip() {
   for (const i of list.value) if (i.c) store?.patch(i.id, { d: true, c: false })
 }
 
+// Empties the whole list (both tabs) for everyone with the link, so it asks first.
+function clearAll() {
+  if (!confirm('Počistim cel seznam? Izbrisani bodo vsi izdelki v Nakupu in Načrtu, za vse, ki imajo povezavo.')) return
+  store?.remove(all.value.map((i) => i.id))
+}
+
 /* ------------------------------------------------------------------ share */
 
 const shared = ref(false)
@@ -358,6 +364,7 @@ function rowStyle(index: number) {
         </button>
         <p class="hint">Obkljukano gre v Načrt kot »imamo«.</p>
       </template>
+      <button v-if="all.length" type="button" class="clear" @click="clearAll">Počisti seznam</button>
     </footer>
   </main>
 </template>
@@ -600,6 +607,19 @@ h1 {
 .finish:hover { background: var(--slate-700); }
 .finish:active { scale: .96; }
 .foot .hint + .finish { margin-top: 4px; }
+.clear {
+  height: 44px;
+  padding: 0 20px;
+  border: 0;
+  border-radius: 999px;
+  background: none;
+  box-shadow: inset 0 0 0 1.5px var(--stone-300);
+  color: var(--paprika);
+  font-size: .9rem;
+  font-weight: 750;
+  transition: box-shadow .15s;
+}
+.clear:hover { box-shadow: inset 0 0 0 1.5px var(--paprika); }
 
 /* ------------------------------------------------------------------ Nakup / Načrt switch */
 .tabs {
